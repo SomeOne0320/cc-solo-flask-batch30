@@ -42,6 +42,57 @@ method::
     )
 
 
+Scoped Overrides
+----------------
+
+Sometimes a value only needs to change for part of a request, for example
+while rendering a preview with different feature switches, units, or display
+rules. Changing ``app.config`` directly would affect any other request being
+handled in the same process. Use the :meth:`~flask.Config.override` context
+manager instead::
+
+    with app.config.override({"TESTING": True}):
+        assert app.config["TESTING"] is True
+
+    assert app.config["TESTING"] is False
+
+The mapping passed to ``override`` is not written into the application
+config. It is kept as a temporary layer for the current app or request
+context. Inside the block, the usual config interface sees the merged
+result: subscripts (``config["KEY"]``), :meth:`~flask.Config.get`,
+membership tests, and iteration all return overridden values, while keys
+that were not overridden continue to come from the application config.
+Writes and the ``from_*`` loading methods still target the underlying
+application config.
+
+Nested ``override`` blocks stack on top of each other, and each block
+restores the previous values when it exits, even if an exception is raised.
+Because the layers are stored in context variables, they are isolated per
+request and application: concurrent requests never see each other's
+overrides, and an app's overrides remain visible while another app's
+context is nested inside it.
+
+A streamed response can keep using the overrides while its generator runs.
+Enter the block inside the generator and preserve the request context with
+:func:`~flask.stream_with_context` so the context variables stay available
+between chunks::
+
+    from flask import Response, current_app, stream_with_context
+
+    @app.route("/stream")
+    def stream():
+        @stream_with_context
+        def generate():
+            with current_app.config.override({"TESTING": True}):
+                yield "testing is "
+                yield str(current_app.config["TESTING"])
+
+        return Response(generate())
+
+The layers are discarded when the context is popped, or when the response is
+closed.
+
+
 Debug Mode
 ----------
 

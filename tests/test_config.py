@@ -1,10 +1,15 @@
 import json
 import os
+import threading
+import time
 import tomllib
+from collections.abc import Mapping
 
 import pytest
 
 import flask
+from flask.globals import _cv_app
+from flask.globals import _cv_config_overrides
 
 # config keys used for the TestConfig
 TEST_KEY = "foo"
@@ -248,3 +253,300 @@ def test_from_pyfile_weird_encoding(tmp_path, encoding):
     app.config.from_pyfile(os.fspath(f))
     value = app.config["TEST_VALUE"]
     assert value == "föö"
+
+
+class TestConfigOverride:
+    def test_override_subscript_get_and_iteration(self, app):
+        app.config.update(BASE="base", SHARED="old", OTHER="keep")
+        base_count = len(app.config)
+
+        with app.app_context():
+            with app.config.override({"SHARED": "new", "ONLY_IN_OVERRIDE": "x"}):
+                # Subscripts see overridden and new keys.
+                assert app.config["SHARED"] == "new"
+                assert app.config["ONLY_IN_OVERRIDE"] == "x"
+                # Uncovered keys still come from the application config.
+                assert app.config["BASE"] == "base"
+                assert app.config.get("OTHER") == "keep"
+                assert app.config.get("MISSING", "default") == "default"
+                # Membership and the full mapping interface use the merge.
+                assert "ONLY_IN_OVERRIDE" in app.config
+                assert "SHARED" in app.config
+                assert dict(app.config)["SHARED"] == "new"
+                assert dict(app.config)["BASE"] == "base"
+                assert app.config.copy()["SHARED"] == "new"
+                assert ("SHARED", "new") in app.config.items()
+                assert "new" in app.config.values()
+                assert len(app.config) == base_count + 1
+                assert len(app.config) == len(set(app.config))
+
+            # Everything is restored when the block exits.
+            assert app.config["SHARED"] == "old"
+            assert "ONLY_IN_OVERRIDE" not in app.config
+            assert len(app.config) == base_count
+
+    def test_override_applies_to_get_namespace(self, app):
+        app.config.update(FOO_OPTION_1="base1", FOO_OPTION_2="base2")
+
+        with app.app_context():
+            with app.config.override({"FOO_OPTION_1": "preview1", "FOO_EXTRA": "x"}):
+                assert app.config.get_namespace("FOO_") == {
+                    "option_1": "preview1",
+                    "option_2": "base2",
+                    "extra": "x",
+                }
+
+            assert app.config.get_namespace("FOO_") == {
+                "option_1": "base1",
+                "option_2": "base2",
+            }
+
+    def test_override_does_not_modify_base_config(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with app.config.override({"KEY": "temp"}):
+                assert app.config["KEY"] == "temp"
+
+            assert dict.__getitem__(app.config, "KEY") == "base"
+
+        assert app.config["KEY"] == "base"
+
+    def test_nested_override_restores_outer_layer(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with app.config.override({"KEY": "outer"}):
+                assert app.config["KEY"] == "outer"
+
+                with app.config.override({"KEY": "inner"}):
+                    assert app.config["KEY"] == "inner"
+
+                assert app.config["KEY"] == "outer"
+
+            assert app.config["KEY"] == "base"
+
+    def test_override_restored_after_exception(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with pytest.raises(RuntimeError):
+                with app.config.override({"KEY": "temp"}):
+                    assert app.config["KEY"] == "temp"
+                    raise RuntimeError("boom")
+
+            assert app.config["KEY"] == "base"
+
+    def test_override_accepts_mapping_types(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with app.config.override({"KEY": "dict"}):
+                assert app.config["KEY"] == "dict"
+
+            class CustomMapping(Mapping):
+                def __getitem__(self, key):
+                    return "mapping"
+
+                def __iter__(self):
+                    return iter(["KEY"])
+
+                def __len__(self):
+                    return 1
+
+            with app.config.override(CustomMapping()):
+                assert app.config["KEY"] == "mapping"
+
+            assert app.config["KEY"] == "base"
+
+    def test_override_requires_app_context(self, app):
+        with pytest.raises(RuntimeError):
+            with app.config.override({"KEY": "temp"}):
+                pass
+
+    def test_overlapping_app_contexts_are_independent(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with app.config.override({"KEY": "outer"}):
+                with app.app_context():
+                    # The inner context starts with its own empty slot.
+                    assert app.config["KEY"] == "base"
+
+                    with app.config.override({"KEY": "inner"}):
+                        assert app.config["KEY"] == "inner"
+
+                    assert app.config["KEY"] == "base"
+
+                # The outer override is untouched.
+                assert app.config["KEY"] == "outer"
+
+            assert app.config["KEY"] == "base"
+
+    def test_independent_apps_do_not_interfere(self):
+        app1 = flask.Flask(__name__)
+        app2 = flask.Flask(__name__)
+        app1.config["KEY"] = "one"
+        app2.config["KEY"] = "two"
+
+        with app1.app_context():
+            with app1.config.override({"KEY": "temp-one"}):
+                with app2.app_context():
+                    assert flask.current_app.config["KEY"] == "two"
+
+                    with app2.config.override({"KEY": "temp-two"}):
+                        assert flask.current_app.config["KEY"] == "temp-two"
+                        # The outer app's overrides remain reachable.
+                        assert app1.config["KEY"] == "temp-one"
+
+                    assert flask.current_app.config["KEY"] == "two"
+
+                assert app1.config["KEY"] == "temp-one"
+
+        assert app1.config["KEY"] == "one"
+        assert app2.config["KEY"] == "two"
+
+    def test_overrides_do_not_leak_between_contexts(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with app.config.override({"KEY": "temp"}):
+                assert app.config["KEY"] == "temp"
+
+        with app.app_context():
+            assert app.config["KEY"] == "base"
+
+    def test_writes_and_loaders_target_base_config(self, app):
+        app.config["KEY"] = "base"
+
+        with app.app_context():
+            with app.config.override({"KEY": "shadow"}):
+                app.config["KEY"] = "written"
+                app.config.from_mapping({"LOADED": "yes"})
+                # The override keeps shadowing while active.
+                assert app.config["KEY"] == "shadow"
+
+            assert app.config["KEY"] == "written"
+            assert app.config["LOADED"] == "yes"
+
+    def test_config_attribute_sees_override(self, app):
+        app.secret_key = "base"
+
+        with app.app_context():
+            with app.config.override({"SECRET_KEY": "temp"}):
+                assert app.secret_key == "temp"
+
+            assert app.secret_key == "base"
+
+    def test_override_in_request(self, app, client):
+        app.config["FEATURE"] = "off"
+
+        @app.route("/preview")
+        def preview():
+            with flask.current_app.config.override({"FEATURE": "on"}):
+                return flask.current_app.config["FEATURE"]
+
+        @app.route("/normal")
+        def normal():
+            return flask.current_app.config["FEATURE"]
+
+        assert client.get("/preview").data == b"on"
+        assert client.get("/normal").data == b"off"
+        # A later request must not see the earlier request's override.
+        assert client.get("/normal").data == b"off"
+
+    def test_overlapping_request_contexts(self, app):
+        app.config["FEATURE"] = "base"
+
+        with app.test_request_context():
+            with flask.current_app.config.override({"FEATURE": "outer"}):
+                with app.test_request_context():
+                    assert flask.current_app.config["FEATURE"] == "base"
+
+                    with flask.current_app.config.override({"FEATURE": "inner"}):
+                        assert flask.current_app.config["FEATURE"] == "inner"
+
+                    assert flask.current_app.config["FEATURE"] == "base"
+
+                assert flask.current_app.config["FEATURE"] == "outer"
+
+            assert flask.current_app.config["FEATURE"] == "base"
+
+    def test_concurrent_requests_are_isolated(self, app):
+        app.config["FEATURE"] = "base"
+        errors = []
+
+        def worker(use_override):
+            try:
+                with app.test_request_context():
+                    if use_override:
+                        with flask.current_app.config.override({"FEATURE": "thread"}):
+                            for _ in range(50):
+                                assert flask.current_app.config["FEATURE"] == "thread"
+                                time.sleep(0.001)
+                    else:
+                        for _ in range(50):
+                            assert flask.current_app.config["FEATURE"] == "base"
+                            time.sleep(0.001)
+            except Exception as e:  # pragma: no cover - failure reporting
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=worker, args=(True,)),
+            threading.Thread(target=worker, args=(False,)),
+        ]
+
+        for thread in threads:
+            thread.start()
+
+        for thread in threads:
+            thread.join()
+
+        assert not errors
+
+    def test_streaming_generator_keeps_override(self, app, client):
+        app.config.update(PRICE_SWITCH="base", UNIT="kg")
+
+        @app.route("/stream")
+        def stream():
+            @flask.stream_with_context
+            def generate():
+                with flask.current_app.config.override(
+                    {"PRICE_SWITCH": "preview", "UNIT": "pc"}
+                ):
+                    for _ in range(3):
+                        yield (
+                            f"{flask.current_app.config['PRICE_SWITCH']}"
+                            f"/{flask.current_app.config['UNIT']}\n"
+                        )
+
+            return flask.Response(generate())
+
+        response = client.get("/stream")
+        assert response.data == b"preview/pc\n" * 3
+
+        # The override and preserved context are released after iteration.
+        assert not _cv_config_overrides.get(None)
+        assert _cv_app.get(None) is None
+
+    def test_streaming_early_close_releases_override(self, app, client):
+        app.config["PRICE_SWITCH"] = "base"
+
+        @app.route("/stream")
+        def stream():
+            def generate():
+                with flask.current_app.config.override({"PRICE_SWITCH": "preview"}):
+                    yield "first"
+                    yield "second"
+
+            return flask.Response(flask.stream_with_context(generate()))
+
+        response = client.get("/stream")
+        iterator = response.response
+        assert next(iterator) == b"first"
+        iterator.close()
+
+        assert not _cv_config_overrides.get(None)
+
+        with app.test_request_context():
+            assert flask.current_app.config["PRICE_SWITCH"] == "base"

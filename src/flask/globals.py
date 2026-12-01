@@ -7,6 +7,7 @@ from werkzeug.local import LocalProxy
 
 if t.TYPE_CHECKING:  # pragma: no cover
     from .app import Flask
+    from .config import Config
     from .ctx import _AppCtxGlobals
     from .ctx import AppContext
     from .sessions import SessionMixin
@@ -29,6 +30,10 @@ if t.TYPE_CHECKING:  # pragma: no cover
 
     class SessionMixinProxy(ProxyMixin[SessionMixin], SessionMixin): ...
 
+    # A pushed context's config together with its active override layers.
+    _ConfigOverrideSlot = tuple[Config, list[dict[str, t.Any]]]
+    _ConfigOverrideStack = list[_ConfigOverrideSlot]
+
 
 _no_app_msg = """\
 Working outside of application context.
@@ -38,6 +43,15 @@ solve this, set up an app context using 'with app.app_context()'. See the
 documentation on app context for more information.\
 """
 _cv_app: ContextVar[AppContext] = ContextVar("flask.app_ctx")
+_cv_config_overrides: ContextVar[_ConfigOverrideStack | None] = ContextVar(
+    "flask.config_overrides"
+)
+"""Stack of config override slots, one per pushed app context. Each entry is
+a ``(config, layers)`` pair where ``config`` is the app's
+:class:`~flask.Config` and ``layers`` holds the active
+:meth:`~flask.Config.override` mappings for that context. Stored in a context
+variable so concurrent requests and separate applications keep independent
+data; :meth:`.AppContext.pop` removes the top slot."""
 app_ctx: AppContextProxy = LocalProxy(  # type: ignore[assignment]
     _cv_app, unbound_message=_no_app_msg
 )

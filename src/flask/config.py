@@ -5,8 +5,11 @@ import json
 import os
 import types
 import typing as t
+from contextlib import contextmanager
 
 from werkzeug.utils import import_string
+
+from .globals import _cv_config_overrides
 
 if t.TYPE_CHECKING:
     import typing_extensions as te
@@ -98,6 +101,135 @@ class Config(dict):  # type: ignore[type-arg]
     ) -> None:
         super().__init__(defaults or {})
         self.root_path = root_path
+
+    def _get_override_layers(self) -> list[dict[str, t.Any]] | None:
+        """The active override layers for this config, with the innermost
+        layer last. Searches the context's override stack from the inside
+        out, so an outer app context's overrides stay visible while another
+        app's context is nested inside it. Returns ``None`` if no pushed
+        context belongs to this config's app.
+        """
+        stack = _cv_config_overrides.get(None)
+
+        if stack is None:
+            return None
+
+        for config, layers in reversed(stack):
+            if config is self:
+                return layers
+
+        return None
+
+    def _effective(self) -> dict[str, t.Any]:
+        """A snapshot of the base values with the current override layers
+        applied, with the innermost layer taking precedence.
+        """
+        layers = self._get_override_layers()
+
+        # Read the base storage directly to avoid recursing into the
+        # overridden mapping methods.
+        rv = {key: dict.__getitem__(self, key) for key in dict.__iter__(self)}
+
+        if layers:
+            for layer in layers:
+                rv.update(layer)
+
+        return rv
+
+    @contextmanager
+    def override(self, mapping: t.Mapping[str, t.Any]) -> t.Iterator[te.Self]:
+        """Temporarily override config values for the current app context.
+
+        The given mapping does not modify the application config. Instead, it
+        is pushed onto a stack kept in a context variable for the duration of
+        the current app context. While the context manager is active, reads
+        through the normal mapping interface, such as subscripts,
+        :meth:`get`, and iteration, see the overridden values. Keys that are
+        not overridden are still read from the application config. When the
+        block exits, including if an exception is raised, the layer is
+        removed and the previous values are visible again.
+
+        Because the stack lives in a context variable, each request and app
+        context gets its own data, so concurrent requests and separate
+        applications do not affect each other. Nested ``override`` blocks
+        stack on top of each other, and an outer context's overrides remain
+        visible while another application's context is nested inside it. A
+        generator, such as one used by a streamed response, keeps seeing the
+        overrides as long as it runs with the request context preserved.
+
+        .. code-block:: python
+
+            with app.config.override({"TESTING": True}):
+                assert app.config["TESTING"] is True
+
+        :param mapping: The values to override while the block is active.
+        """
+        layers = self._get_override_layers()
+
+        if layers is None:
+            raise RuntimeError(
+                "'config.override' can only be used when an app context"
+                " for the config's application is active, such as in a"
+                " view function."
+            )
+
+        layers.append(dict(mapping))
+
+        try:
+            yield self
+        finally:
+            layers.pop()
+
+    def __getitem__(self, key: str) -> t.Any:
+        layers = self._get_override_layers()
+
+        if layers:
+            for layer in reversed(layers):
+                if key in layer:
+                    return layer[key]
+
+        return dict.__getitem__(self, key)
+
+    def get(self, key: str, default: t.Any = None) -> t.Any:
+        layers = self._get_override_layers()
+
+        if layers:
+            for layer in reversed(layers):
+                if key in layer:
+                    return layer[key]
+
+        return dict.get(self, key, default)
+
+    def __contains__(self, key: object) -> bool:
+        layers = self._get_override_layers()
+
+        if layers:
+            for layer in layers:
+                if key in layer:
+                    return True
+
+        return dict.__contains__(self, key)
+
+    def __iter__(self) -> t.Iterator[str]:
+        return iter(self._effective())
+
+    def __len__(self) -> int:
+        return len(self._effective())
+
+    def keys(self) -> t.KeysView[str]:  # type: ignore[override]
+        return self._effective().keys()
+
+    def items(self) -> t.ItemsView[str, t.Any]:  # type: ignore[override]
+        return self._effective().items()
+
+    def values(self) -> t.ValuesView[t.Any]:  # type: ignore[override]
+        return self._effective().values()
+
+    def __eq__(self, other: object) -> bool:
+        return self._effective() == other
+
+    def copy(self) -> dict[str, t.Any]:
+        return self._effective()
 
     def from_envvar(self, variable_name: str, silent: bool = False) -> bool:
         """Loads a configuration from an environment variable pointing to
@@ -364,4 +496,4 @@ class Config(dict):  # type: ignore[type-arg]
         return rv
 
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} {dict.__repr__(self)}>"
+        return f"<{type(self).__name__} {self._effective()!r}>"

@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add :meth:`Config.override` to temporarily override config values for the
+    current app or request context without changing the application config.
+    Reads through the normal mapping interface see the merged values, and the
+    overrides are isolated between requests and applications, including in
+    streamed responses.
 
 
 Version 3.1.3

@@ -10,6 +10,7 @@ from werkzeug.routing import MapAdapter
 
 from . import typing as ft
 from .globals import _cv_app
+from .globals import _cv_config_overrides
 from .helpers import _CollectErrors
 from .signals import appcontext_popped
 from .signals import appcontext_pushed
@@ -431,6 +432,19 @@ class AppContext:
             return
 
         self._cv_token = _cv_app.set(self)
+
+        # Give this pushed context its own slot for temporary config
+        # overrides. The context variable is copied per Context, so concurrent
+        # requests keep independent stacks, and nested contexts get nested
+        # slots that are removed again when they pop.
+        override_stack = _cv_config_overrides.get(None)
+
+        if override_stack is None:
+            override_stack = []
+            _cv_config_overrides.set(override_stack)
+
+        override_stack.append((self.app.config, []))
+
         appcontext_pushed.send(self.app, _async_wrapper=self.app.ensure_sync)
 
         if self._request is not None:
@@ -494,6 +508,14 @@ class AppContext:
 
         with collect_errors:
             self.app.do_teardown_appcontext(self, exc)
+
+        # Drop the config override slot created when this context was pushed.
+        # Any layers still in it, for example if an override block did not
+        # exit, are discarded with the slot.
+        override_stack = _cv_config_overrides.get(None)
+
+        if override_stack:
+            override_stack.pop()
 
         _cv_app.reset(self._cv_token)
         self._cv_token = None
