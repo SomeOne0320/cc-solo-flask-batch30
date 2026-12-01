@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Templates can be looked up in a specific blueprint with
+    ``render_template("blueprint::page.html")``, using the registered
+    blueprint name. Relative includes and extends in a namespaced template
+    are resolved in its blueprint first, and can still name another
+    blueprint explicitly.
 
 
 Version 3.1.3

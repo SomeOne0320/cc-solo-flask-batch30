@@ -1,4 +1,5 @@
 import logging
+import os
 
 import pytest
 import werkzeug.serving
@@ -530,3 +531,172 @@ def test_custom_jinja_env():
 
     app = CustomFlask(__name__)
     assert isinstance(app.jinja_env, CustomEnvironment)
+
+
+@pytest.fixture
+def template_dirs(tmp_path):
+    def make(name, files):
+        directory = tmp_path / name
+
+        for file_name, content in files.items():
+            path = directory / file_name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+        return os.fspath(directory)
+
+    return make
+
+
+def test_blueprint_template_namespace(app, client, app_ctx, template_dirs):
+    frontend_dir = template_dirs(
+        "frontend",
+        {
+            "index.html": 'Frontend: {% include "header.html" %}',
+            "header.html": "frontend header",
+        },
+    )
+    admin_dir = template_dirs(
+        "admin",
+        {
+            "index.html": 'Admin: {% include "header.html" %}',
+            "header.html": "admin header",
+        },
+    )
+    app_dir = template_dirs(
+        "app",
+        {
+            "index.html": "App",
+            "header.html": "app header",
+        },
+    )
+    app.jinja_loader.searchpath.append(app_dir)
+    frontend = flask.Blueprint("frontend", __name__, template_folder=frontend_dir)
+    admin = flask.Blueprint("admin", __name__, template_folder=admin_dir)
+
+    @frontend.route("/frontend")
+    def frontend_index():
+        return flask.render_template("frontend::index.html")
+
+    @admin.route("/admin")
+    def admin_index():
+        return flask.render_template("admin::index.html")
+
+    app.register_blueprint(frontend)
+    app.register_blueprint(admin)
+
+    assert client.get("/frontend").data == b"Frontend: frontend header"
+    assert client.get("/admin").data == b"Admin: admin header"
+
+    # Unqualified names keep the original global lookup order.
+    assert flask.render_template("index.html") == "App"
+
+
+def test_blueprint_template_namespace_nested(app, app_ctx, template_dirs):
+    parent_dir = template_dirs("parent", {"page.html": "Parent page"})
+    child_dir = template_dirs("child", {"page.html": "Child page"})
+    parent = flask.Blueprint("parent", __name__, template_folder=parent_dir)
+    child = flask.Blueprint("child", __name__, template_folder=child_dir)
+
+    @parent.route("/parent")
+    def parent_page():
+        return flask.render_template("parent::page.html")
+
+    @child.route("/child")
+    def child_page():
+        return flask.render_template("parent.child::page.html")
+
+    parent.register_blueprint(child, url_prefix="/child")
+    app.register_blueprint(parent, url_prefix="/parent")
+    # Register the same blueprint under another name.
+    app.register_blueprint(parent, url_prefix="/alias", name="parent_alias")
+
+    client = app.test_client()
+    assert client.get("/parent/parent").data == b"Parent page"
+    assert client.get("/parent/child/child").data == b"Child page"
+    assert client.get("/alias/parent").data == b"Parent page"
+
+    # Nested and aliased names resolve to the same blueprint templates.
+    assert flask.render_template("parent_alias::page.html") == "Parent page"
+    assert flask.render_template("parent.child::page.html") == "Child page"
+
+
+def test_blueprint_template_namespace_missing(app, app_ctx):
+    bp = flask.Blueprint("bp", __name__)
+    app.register_blueprint(bp)
+
+    with pytest.raises(TemplateNotFound) as excinfo:
+        flask.render_template("bp::missing.html")
+
+    assert excinfo.value.name == "bp::missing.html"
+
+    with pytest.raises(TemplateNotFound) as excinfo:
+        flask.render_template("missing_bp::index.html")
+
+    assert excinfo.value.name == "missing_bp::index.html"
+
+
+def test_blueprint_template_namespace_relative(app, app_ctx, template_dirs):
+    a_dir = template_dirs(
+        "a",
+        {
+            "page.html": '{% extends "base.html" %}{% block body %}'
+            '{% include "partial.html" %}{% endblock %}',
+            "base.html": 'A[{% block body %}{% endblock %}{% include "footer.html" %}]',
+            "footer.html": "a footer",
+            "partial.html": "a partial",
+            "other.html": '{% include "b::partial.html" %}',
+            "fallback.html": '{% include "shared.html" %}',
+        },
+    )
+    b_dir = template_dirs(
+        "b",
+        {
+            "base.html": "B[{% block body %}{% endblock %}]",
+            "partial.html": "b partial",
+            "footer.html": "b footer",
+        },
+    )
+    app_dir = template_dirs(
+        "app",
+        {
+            "base.html": "APP[{% block body %}{% endblock %}]",
+            "shared.html": "app shared",
+        },
+    )
+    app.jinja_loader.searchpath.append(app_dir)
+    a = flask.Blueprint("a", __name__, template_folder=a_dir)
+    b = flask.Blueprint("b", __name__, template_folder=b_dir)
+    app.register_blueprint(a)
+    app.register_blueprint(b)
+
+    # Relative names in a namespaced template resolve in its own blueprint,
+    # not in the app or whichever blueprint was registered first.
+    assert flask.render_template("a::page.html") == "A[a partiala footer]"
+    assert flask.render_template("b::base.html") == "B[]"
+
+    # Explicitly naming another blueprint overrides relative resolution.
+    assert flask.render_template("a::other.html") == "b partial"
+
+    # If the blueprint does not have the relative template, normal lookup
+    # order is used.
+    assert flask.render_template("a::fallback.html") == "app shared"
+
+
+def test_blueprint_template_namespace_reload(app, app_ctx, template_dirs):
+    bp_dir = template_dirs("bp", {"page.html": "first"})
+    bp = flask.Blueprint("bp", __name__, template_folder=bp_dir)
+    app.register_blueprint(bp)
+    app.jinja_env.auto_reload = True
+
+    assert flask.render_template("bp::page.html") == "first"
+    path = os.path.join(bp_dir, "page.html")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("second")
+
+    # Ensure the mtime changes even on filesystems with coarse timestamps.
+    stat = os.stat(path)
+    os.utime(path, (stat.st_atime, stat.st_mtime + 10))
+
+    assert flask.render_template("bp::page.html") == "second"

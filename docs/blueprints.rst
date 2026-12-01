@@ -262,6 +262,35 @@ the correct templates enable the ``EXPLAIN_TEMPLATE_LOADING`` config
 variable which will instruct Flask to print out the steps it goes through
 to locate templates on every ``render_template`` call.
 
+Templates from a specific blueprint
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The layout above still relies on the global lookup order, so two
+blueprints that both provide :file:`index.html` may resolve to each
+other's template. Prefix the template name with the registered blueprint
+name and ``::`` to only look in that blueprint's template folder::
+
+    render_template("admin::index.html")
+
+This uses the actual name the blueprint was registered with, so it also
+works for nested blueprints and for a blueprint registered multiple times
+under different names. Given the layout above, ``admin::index.html``
+looks for :file:`yourapplication/admin/templates/index.html`, without the
+extra ``admin`` folder.
+
+When a namespaced template uses a relative name in ``{% include %}``,
+``{% extends %}``, or ``{% import %}``, that name is looked up in the same
+blueprint first. For example, ``admin::index.html`` that includes
+:file:`header.html` uses the admin blueprint's :file:`header.html` if it
+has one, otherwise it falls back to the normal lookup order. Include
+another blueprint explicitly with its namespace, such as
+``{% include "frontend::header.html" %}``.
+
+If the named blueprint is not registered, or the blueprint does not have
+the template, :exc:`~jinja2.TemplateNotFound` is raised. Unqualified
+template names keep the lookup order, caching, and auto reload behavior
+described above.
+
 Building URLs
 -------------
 
