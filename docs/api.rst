@@ -249,6 +249,27 @@ HTML ``<script>`` tags.
 
 .. autofunction:: load
 
+A provider can also stream records as they are generated, instead of
+serializing everything into one JSON document. Pass an iterator to
+:meth:`~flask.json.provider.JSONProvider.stream` to get a
+:mimetype:`application/x-ndjson` response where each line is one record
+serialized with the provider's own :meth:`~flask.json.provider.JSONProvider.dumps`
+method. Records are pulled and encoded one at a time while the response is
+sent, so the iterator is not consumed when the response is built, including for
+``HEAD`` requests. Generation runs inside the request context, and the
+iterator and context are released when the stream finishes, raises, or is
+closed by the client.
+
+.. code-block:: python
+
+    @app.route("/reports")
+    def reports():
+        def generate():
+            for row in database.iter_rows():
+                yield row
+
+        return app.json.stream(generate())
+
 .. autoclass:: flask.json.provider.JSONProvider
     :members:
     :member-order: bysource

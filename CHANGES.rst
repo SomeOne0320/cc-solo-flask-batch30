@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add ``JSONProvider.stream`` to stream an iterator of records as a
+    newline-delimited JSON (``application/x-ndjson``) response. Each record is
+    serialized on demand with the app's JSON provider, inside the request
+    context, and the iterator and context are released when the stream ends,
+    errors, or the client disconnects.
 
 
 Version 3.1.3

@@ -10,6 +10,8 @@ from datetime import date
 
 from werkzeug.http import http_date
 
+from ..helpers import stream_with_context
+
 if t.TYPE_CHECKING:  # pragma: no cover
     from werkzeug.sansio.response import Response
 
@@ -103,6 +105,74 @@ class JSONProvider:
         """
         obj = self._prepare_response_obj(args, kwargs)
         return self._app.response_class(self.dumps(obj), mimetype="application/json")
+
+    def stream(
+        self,
+        gen: t.Iterator[t.Any],
+        status: int | str | None = None,
+        headers: t.Mapping[str, str | t.Iterable[str]]
+        | t.Iterable[tuple[str, str]]
+        | None = None,
+    ) -> Response:
+        """Stream the given iterator of records as newline-delimited JSON,
+        and return a :class:`~flask.Response` object with the
+        :attr:`stream_mimetype` mimetype. Each record is serialized with
+        :meth:`dumps` as it is fetched, so the iterator is not consumed
+        when building the response. A client can process each complete
+        record as soon as it is received, instead of waiting for every
+        record to be generated.
+
+        The generator runs inside the current request context, so
+        :data:`.request`, :data:`.session`, and :data:`.g` remain
+        available while records are generated. When the stream finishes,
+        raises an error, or is closed by the client, the iterator is
+        closed and the context is released. If a record cannot be
+        serialized, the error propagates without writing a partial record
+        to the response.
+
+        The response body is not generated for ``HEAD`` requests or
+        otherwise empty responses, so the iterator is not consumed then
+        either.
+
+        :param gen: An iterator of records to serialize.
+        :param status: A status code or status string for the response.
+        :param headers: Additional headers for the response.
+        """
+        response = self._app.response_class(
+            stream_with_context(self._stream_json(gen)),  # type: ignore[arg-type]
+            mimetype=self.stream_mimetype,
+        )
+
+        if status is not None:
+            response.status = status
+
+        if headers:
+            response.headers.update(headers)
+
+        return response
+
+    def _stream_json(self, gen: t.Iterator[t.Any]) -> t.Iterator[str]:
+        """Serialize each record yielded by ``gen`` as one complete line
+        of JSON. The given iterator is closed when generation ends for any
+        reason.
+        """
+        try:
+            for record in gen:
+                yield f"{self._dumps_stream(record)}\n"
+        finally:
+            close = getattr(gen, "close", None)
+
+            if close is not None:
+                close()
+
+    def _dumps_stream(self, obj: t.Any) -> str:
+        """Serialize one record for :meth:`stream`."""
+        return self.dumps(obj)
+
+    stream_mimetype = "application/x-ndjson"
+    """The mimetype set in :meth:`stream`. Each line of the response body
+    is one JSON record, in the newline-delimited JSON (NDJSON) format.
+    """
 
 
 def _default(o: t.Any) -> t.Any:
@@ -213,3 +283,8 @@ class DefaultJSONProvider(JSONProvider):
         return self._app.response_class(
             f"{self.dumps(obj, **dump_args)}\n", mimetype=self.mimetype
         )
+
+    def _dumps_stream(self, obj: t.Any) -> str:
+        # Always use compact separators so each record fits on one line,
+        # regardless of the ``compact`` or debug mode settings.
+        return self.dumps(obj, separators=(",", ":"))
