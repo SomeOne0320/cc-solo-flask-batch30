@@ -281,6 +281,10 @@ class Blueprint(Scaffold):
         :param options: Keyword arguments forwarded from
             :meth:`~Flask.register_blueprint`.
 
+        .. versionchanged:: 3.2
+            The ``cli_aliases`` option can add short aliases for the
+            blueprint's CLI commands to this registration.
+
         .. versionchanged:: 2.3
             Nested blueprints now correctly apply subdomains.
 
@@ -313,6 +317,30 @@ class Blueprint(Scaffold):
                 f" provide a unique name."
             )
 
+        cli_resolved_group = options.get("cli_group", self.cli_group)
+        cli_aliases = options.get("cli_aliases")
+
+        if cli_aliases is not None:
+            from ..cli import _build_cli_aliases
+
+            # An alias is scoped to this registration. Look up the target in
+            # this blueprint's commands, and add the alias to the app rather
+            # than changing this blueprint's command objects or another
+            # registration of the same blueprint. All aliases are validated
+            # before the registration changes anything, so an error leaves the
+            # app's CLI unchanged.
+            reserved: set[str] = set()
+
+            if self.cli.commands:
+                if cli_resolved_group is None:
+                    reserved.update(self.cli.commands)
+                elif cli_resolved_group is _sentinel:
+                    reserved.add(name)
+                else:
+                    reserved.add(cli_resolved_group)
+
+            alias_commands = _build_cli_aliases(app, self, cli_aliases, reserved)
+
         first_bp_registration = not any(bp is self for bp in app.blueprints.values())
         first_name_registration = name not in app.blueprints
 
@@ -334,8 +362,6 @@ class Blueprint(Scaffold):
         for deferred in self.deferred_functions:
             deferred(state)
 
-        cli_resolved_group = options.get("cli_group", self.cli_group)
-
         if self.cli.commands:
             if cli_resolved_group is None:
                 app.cli.commands.update(self.cli.commands)
@@ -345,6 +371,9 @@ class Blueprint(Scaffold):
             else:
                 self.cli.name = cli_resolved_group
                 app.cli.add_command(self.cli)
+
+        if cli_aliases is not None:
+            app.cli.commands.update(alias_commands)
 
         for blueprint, bp_options in self._blueprints:
             bp_options = bp_options.copy()

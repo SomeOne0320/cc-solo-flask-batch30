@@ -698,6 +698,214 @@ def test_cli_empty(app):
     assert result.exit_code == 2, f"Unexpected success:\n\n{result.output}"
 
 
+def _reports_blueprint():
+    bp = Blueprint("reports", __name__)
+
+    @bp.cli.command("report")
+    @click.option("--mode", default="live")
+    def report(mode):
+        click.echo(f"report {mode} {current_app.name}")
+
+    return bp
+
+
+def test_cli_alias_defaults_are_per_registration(app):
+    """Aliases set defaults for one registration without changing the command
+    or another registration of the same blueprint.
+    """
+    bp = _reports_blueprint()
+    other = Flask("other_app", root_path=app.root_path)
+
+    app.register_blueprint(
+        bp,
+        cli_aliases={"drill": ("report", {"mode": "drill"})},
+    )
+    other.register_blueprint(
+        bp,
+        name="north",
+        cli_aliases={"drill": {"command": "report", "defaults": {"--mode": "train"}}},
+    )
+
+    runner = app.test_cli_runner()
+    other_runner = other.test_cli_runner()
+
+    result = runner.invoke(args=["drill"])
+    assert result.exit_code == 0
+    assert "report drill flask_test" in result.output
+
+    result = other_runner.invoke(args=["drill"])
+    assert result.exit_code == 0
+    assert "report train other_app" in result.output
+
+    # The original command and the other app's registration don't get the
+    # alias's default.
+    result = runner.invoke(args=["reports", "report"])
+    assert result.exit_code == 0
+    assert "report live flask_test" in result.output
+
+    result = other_runner.invoke(args=["north", "report"])
+    assert result.exit_code == 0
+    assert "report live other_app" in result.output
+
+    # The same command registered twice on one app keeps separate aliases.
+    second = Flask("second_app", root_path=app.root_path)
+    second.register_blueprint(bp, name="second", cli_aliases={"short": "report"})
+
+    result = second.test_cli_runner().invoke(args=["short"])
+    assert result.exit_code == 0
+    assert "report live second_app" in result.output
+
+
+def test_cli_alias_explicit_args_win(app):
+    bp = _reports_blueprint()
+    app.register_blueprint(bp, cli_aliases={"drill": ("report", {"mode": "drill"})})
+
+    result = app.test_cli_runner().invoke(args=["drill", "--mode", "live"])
+    assert result.exit_code == 0
+    assert "report live flask_test" in result.output
+
+
+def test_cli_alias_same_app_two_registrations(app):
+    """Each registration of the same blueprint gets its own alias defaults."""
+    bp = _reports_blueprint()
+    app.register_blueprint(
+        bp,
+        name="south",
+        cli_aliases={"drill": ("report", {"mode": "drill"})},
+    )
+    app.register_blueprint(
+        bp,
+        name="north",
+        cli_aliases={"brief": ("report", {"mode": "brief"}), "run-report": "report"},
+    )
+
+    runner = app.test_cli_runner()
+
+    result = runner.invoke(args=["drill"])
+    assert result.exit_code == 0
+    assert "report drill" in result.output
+
+    result = runner.invoke(args=["brief"])
+    assert result.exit_code == 0
+    assert "report brief" in result.output
+
+    result = runner.invoke(args=["run-report"])
+    assert result.exit_code == 0
+    assert "report live" in result.output
+
+    result = runner.invoke(args=["south", "report"])
+    assert result.exit_code == 0
+    assert "report live" in result.output
+
+    result = runner.invoke(args=["north", "report"])
+    assert result.exit_code == 0
+    assert "report live" in result.output
+
+
+def test_cli_alias_conflicts_between_registrations(app):
+    """Two registrations can't claim the same alias name."""
+    bp = _reports_blueprint()
+    app.register_blueprint(bp, name="south", cli_aliases={"drill": "report"})
+
+    with pytest.raises(ValueError, match="already registered"):
+        app.register_blueprint(bp, name="north", cli_aliases={"drill": "report"})
+
+    result = app.test_cli_runner().invoke(args=["drill"])
+    assert result.exit_code == 0
+    assert "report live" in result.output
+
+
+def test_cli_alias_to_group(app):
+    """An alias can target a group, with defaults applying to the group."""
+    bp = Blueprint("admin", __name__)
+
+    @bp.cli.group("users")
+    def users(): ...
+
+    @users.command("list")
+    @click.option("--region", default="all")
+    def list_users(region):
+        click.echo(f"list {region} {current_app.name}")
+
+    app.register_blueprint(bp, cli_aliases={"ul": ("users", {"region": "south"})})
+
+    result = app.test_cli_runner().invoke(args=["ul", "list"])
+    assert result.exit_code == 0
+    assert "list all flask_test" in result.output
+
+    result = app.test_cli_runner().invoke(args=["ul", "list", "--region", "north"])
+    assert result.exit_code == 0
+    assert "list north flask_test" in result.output
+
+
+def test_cli_alias_parsing_and_help(app):
+    """An alias goes through the target's option parsing and shows in help."""
+    bp = _reports_blueprint()
+    app.register_blueprint(bp, cli_aliases={"drill": ("report", {"mode": "drill"})})
+
+    runner = app.test_cli_runner()
+
+    result = runner.invoke(args=["--help"])
+    assert result.exit_code == 0
+    assert "drill" in result.output
+
+    result = runner.invoke(args=["drill", "--help"])
+    assert result.exit_code == 0
+    assert "--mode" in result.output
+
+    result = runner.invoke(args=["drill", "--nope"])
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+
+
+def test_cli_alias_app_context(app):
+    """An alias runs its target in the app's context."""
+    bp = Blueprint("ctx", __name__)
+
+    @bp.cli.command("where")
+    def where():
+        click.echo(current_app.name)
+
+    app.register_blueprint(bp, cli_aliases={"w": "where"})
+
+    result = app.test_cli_runner().invoke(args=["w"])
+    assert result.exit_code == 0
+    assert "flask_test" in result.output
+
+
+def test_cli_alias_missing_target(app):
+    bp = _reports_blueprint()
+
+    with pytest.raises(ValueError, match="no CLI command named 'missing'"):
+        app.register_blueprint(bp, cli_aliases={"x": "missing"})
+
+    # The failed registration did not add the blueprint's commands.
+    assert "reports" not in app.cli.commands
+
+
+def test_cli_alias_conflict_keeps_existing(app):
+    bp = _reports_blueprint()
+
+    @app.cli.command("drill")
+    def existing():
+        click.echo("existing")
+
+    with pytest.raises(ValueError, match="already registered"):
+        app.register_blueprint(bp, cli_aliases={"drill": "report"})
+
+    # The existing command is still available.
+    result = app.test_cli_runner().invoke(args=["drill"])
+    assert result.exit_code == 0
+    assert "existing" in result.output
+
+    # The blueprint's own command is also still available after registering
+    # without the alias.
+    app.register_blueprint(bp, name="reports2")
+    result = app.test_cli_runner().invoke(args=["reports2", "report"])
+    assert result.exit_code == 0
+    assert "report live" in result.output
+
+
 def test_run_exclude_patterns():
     ctx = run_command.make_context("run", ["--exclude-patterns", __file__])
     assert ctx.params["exclude_patterns"] == [__file__]

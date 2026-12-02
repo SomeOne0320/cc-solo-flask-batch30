@@ -418,6 +418,54 @@ commands directly to the application's level:
     $ flask create alice
 
 
+CLI Aliases
+~~~~~~~~~~~
+
+Sometimes an application wants a shorter entry point to a blueprint command
+with different defaults. For example, one deployment may want the full
+reporting command, while another wants a short command that runs it in
+"drill" mode by default. Set ``cli_aliases`` when registering the blueprint
+to add such an alias. Each key is an alias name, and the value names one of
+the blueprint's commands, optionally with default options to apply when
+running through the alias.
+
+.. code-block:: python
+
+    bp = Blueprint('reports', __name__)
+
+    @bp.cli.command('report')
+    @click.option('--mode', default='live')
+    def report(mode):
+        ...
+
+    app.register_blueprint(bp)
+    # Adds a short "drill" command that defaults to --mode=drill.
+    app.register_blueprint(
+        bp,
+        name='reports-drill',
+        cli_aliases={'drill': ('report', {'mode': 'drill'})},
+    )
+
+.. code-block:: text
+
+    $ flask drill
+    # runs the "report" command with --mode=drill
+
+The alias runs the original command's callback, including its option parsing
+and the app context. Options given on the command line take precedence over
+the alias's defaults. The defaults only apply to the alias: the original
+command, other applications registering the same blueprint, and other
+registrations in the same application are not changed. Aliases appear in the
+output of ``flask --help``. Registering an alias that targets a command the
+blueprint doesn't define, or that has the same name as an existing command,
+raises a ``ValueError`` and leaves the existing command available.
+
+The value may also be a mapping, ``{'command': 'report', 'defaults': {'mode':
+'drill'}}``, or just the command name. Default keys may be parameter names
+(``mode``) or option names (``--mode``). An alias can target a command using
+``cli_group=None`` as well as a nested command or group.
+
+
 Application Context
 ~~~~~~~~~~~~~~~~~~~
 

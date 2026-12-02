@@ -581,9 +581,26 @@ class App(Scaffold):
         :param subdomain: Blueprint routes will match on this subdomain.
         :param url_defaults: Blueprint routes will use these default values for
             view arguments.
+        :param cli_group: Name of the Click group that will contain the
+            blueprint's CLI commands. Use ``None`` to add them directly to the
+            app's CLI. The default is the blueprint's ``cli_group``.
+        :param cli_aliases: Additional short CLI commands for this registration
+            only. Each key is an alias name, and the value names one of the
+            blueprint's CLI commands, optionally with default options. For
+            example, ``{"drill": ("report", {"mode": "drill"})}`` adds a
+            ``drill`` command that runs the ``report`` command with ``--mode``
+            defaulting to ``"drill"``. An alias can also be a mapping,
+            ``{"drill": {"command": "report", "defaults": {"mode": "drill"}}``,
+            or just a command name. Defaults only apply to the alias;
+            options given on the command line take precedence, and neither the
+            target command nor other registrations are changed. The alias
+            appears in CLI help.
         :param options: Additional keyword arguments are passed to
             :class:`~flask.blueprints.BlueprintSetupState`. They can be
             accessed in :meth:`~flask.Blueprint.record` callbacks.
+
+        .. versionchanged:: 3.2
+            Added the ``cli_aliases`` option.
 
         .. versionchanged:: 2.0.1
             The ``name`` option can be used to change the (pre-dotted)

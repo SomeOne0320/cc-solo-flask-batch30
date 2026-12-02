@@ -32,6 +32,8 @@ if t.TYPE_CHECKING:
     from _typeshed.wsgi import WSGIEnvironment
 
     from .app import Flask
+    from .sansio.app import App
+    from .sansio.blueprints import Blueprint as SansioBlueprint
 
 
 class NoAppException(click.UsageError):
@@ -400,6 +402,241 @@ def with_appcontext(f: F) -> F:
         return ctx.invoke(f, *args, **kwargs)
 
     return update_wrapper(decorator, f)  # type: ignore[return-value]
+
+
+class _AliasedCommand(click.Command):
+    """Run another command using arguments and defaults set by an alias.
+
+    The alias does not change the target command. Instead, it creates a new
+    context for the target command, so option defaults only apply to this
+    alias invocation. Arguments given on the command line are parsed by the
+    target command and take precedence over the alias defaults.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        target: click.Command,
+        defaults: dict[str, t.Any] | None = None,
+    ) -> None:
+        short_help = target.get_short_help_str()
+
+        if not short_help:
+            short_help = f"Alias for '{target.name}'."
+
+        super().__init__(
+            name,
+            # Arguments are forwarded unchanged to the target command, which
+            # parses options and handles ``--help`` itself.
+            add_help_option=False,
+            context_settings={
+                "ignore_unknown_options": True,
+                "allow_extra_args": True,
+                "allow_interspersed_args": True,
+            },
+            help=target.help,
+            short_help=short_help,
+        )
+        self.target = target
+        self.defaults = defaults
+
+    def invoke(self, ctx: click.Context) -> t.Any:
+        args = list(ctx.args)
+
+        default_map = dict(self.target.context_settings.get("default_map") or {})
+        default_map.update(self.defaults or {})
+
+        # Use the alias's parent context so that help and usage output refer
+        # to the alias name, not the alias then the target name nested twice.
+        with self.target.make_context(
+            ctx.info_name or self.name,
+            args,
+            parent=ctx.parent,
+            default_map=default_map or None,
+        ) as target_ctx:
+            return self.target.invoke(target_ctx)
+
+
+def _parse_cli_alias(
+    alias: str, spec: t.Any
+) -> tuple[click.Command | str, dict[str, t.Any] | None]:
+    """Get the target command and default options for an alias."""
+    defaults: dict[str, t.Any] | None = None
+
+    if not isinstance(alias, str) or not alias:
+        raise ValueError("CLI alias names must be non-empty strings.")
+
+    if isinstance(spec, click.Command):
+        target: click.Command | str | None = spec
+    elif isinstance(spec, str):
+        target = spec
+    elif isinstance(spec, (tuple, list)):
+        if len(spec) != 2 or not isinstance(spec[0], (str, click.Command)):
+            raise TypeError(
+                f"CLI alias '{alias}' must be a command name, a command, a"
+                " (command, defaults) pair, or a dict."
+            )
+
+        target, defaults = spec
+    elif isinstance(spec, dict):
+        target = spec.get("command", spec.get("target"))
+
+        for key in ("defaults", "default_options", "default_map", "options"):
+            if key in spec:
+                defaults = spec[key]
+                break
+
+        if target is None and defaults is None and len(spec) == 1:
+            # Accept ``{"alias": {"command": {"--option": value}}}``.
+            command_name, options = next(iter(spec.items()))
+
+            if isinstance(command_name, str) and (
+                options is None or isinstance(options, dict)
+            ):
+                target = command_name
+                defaults = options
+
+        if defaults is None and target is not None:
+            defaults = {
+                key: value
+                for key, value in spec.items()
+                if key not in {"command", "target"}
+            }
+    else:
+        raise TypeError(
+            f"CLI alias '{alias}' must be a command name, a command, a"
+            " (command, defaults) pair, or a dict."
+        )
+
+    if not isinstance(target, (str, click.Command)):
+        raise TypeError(f"CLI alias '{alias}' does not name a command.")
+
+    if defaults is not None and not isinstance(defaults, dict):
+        raise TypeError(f"Defaults for CLI alias '{alias}' must be a dict.")
+
+    return target, defaults
+
+
+def _normalize_cli_aliases(aliases: t.Any) -> dict[str, t.Any]:
+    """Accept a mapping of alias names to specs, or a sequence of them."""
+    if isinstance(aliases, dict):
+        normalized = aliases
+    elif isinstance(aliases, (list, tuple)):
+        normalized = {}
+
+        for entry in aliases:
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                alias, spec = entry
+            elif isinstance(entry, (list, tuple)) and len(entry) == 3:
+                alias, target, defaults = entry
+                spec = (target, defaults)
+            elif isinstance(entry, dict):
+                alias = entry.get("alias", entry.get("name"))
+
+                if alias is None:
+                    raise ValueError("CLI alias entries must have a name.")
+
+                spec = {
+                    key: value
+                    for key, value in entry.items()
+                    if key not in {"alias", "name"}
+                }
+            else:
+                raise TypeError(
+                    "cli_aliases must be a dict, or a sequence of (name, spec)"
+                    " pairs or dicts."
+                )
+
+            if not isinstance(alias, str) or not alias:
+                raise ValueError("CLI alias names must be non-empty strings.")
+
+            if alias in normalized:
+                raise ValueError(f"Duplicate CLI alias '{alias}'.")
+
+            normalized[alias] = spec
+    else:
+        raise TypeError(
+            "cli_aliases must be a dict, or a sequence of (name, spec) pairs or dicts."
+        )
+
+    for alias in normalized:
+        if not isinstance(alias, str) or not alias:
+            raise ValueError("CLI alias names must be non-empty strings.")
+
+    return normalized
+
+
+def _alias_default_map(
+    command: click.Command, defaults: dict[str, t.Any]
+) -> dict[str, t.Any]:
+    """Map option names, such as ``--mode``, to parameter names."""
+    names: dict[str, str] = {}
+
+    for param in command.params:
+        if param.name is not None:
+            names[param.name] = param.name
+            names[param.name.replace("_", "-")] = param.name
+
+        for opt in (*param.opts, *param.secondary_opts):
+            names[opt] = param.name
+            names[opt.lstrip("-")] = param.name
+
+    return dict(
+        (names.get(key, key.lstrip("-").replace("-", "_")), value)
+        for key, value in defaults.items()
+    )
+
+
+def _build_cli_aliases(
+    app: App,
+    blueprint: SansioBlueprint,
+    aliases: t.Any,
+    reserved: t.Iterable[str] = (),
+) -> dict[str, click.Command]:
+    """Validate alias specs and build the alias commands.
+
+    ``reserved`` names are command names that this registration will add
+    later, such as the blueprint's own group. An alias may not use them.
+    """
+    aliases = _normalize_cli_aliases(aliases)
+    commands = blueprint.cli.commands
+    app_commands = app.cli.commands
+    reserved = set(reserved)
+    new_commands: dict[str, click.Command] = {}
+
+    for alias, spec in aliases.items():
+        target, defaults = _parse_cli_alias(alias, spec)
+
+        if isinstance(target, click.Command):
+            if target not in commands.values():
+                raise ValueError(
+                    f"Cannot register CLI alias '{alias}': the command is not"
+                    f" registered by blueprint '{blueprint.name}'."
+                )
+
+            target_command = target
+        else:
+            if target not in commands:
+                raise ValueError(
+                    f"Cannot register CLI alias '{alias}': blueprint"
+                    f" '{blueprint.name}' has no CLI command named '{target}'."
+                )
+
+            target_command = commands[target]
+
+        if alias in new_commands or alias in app_commands or alias in reserved:
+            raise ValueError(
+                f"Cannot register CLI alias '{alias}': a command with that"
+                " name is already registered on the application."
+            )
+
+        new_commands[alias] = _AliasedCommand(
+            alias,
+            target_command,
+            None if defaults is None else _alias_default_map(target_command, defaults),
+        )
+
+    return new_commands
 
 
 class AppGroup(click.Group):

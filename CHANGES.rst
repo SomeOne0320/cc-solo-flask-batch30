@@ -30,6 +30,9 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add the ``cli_aliases`` option to ``app.register_blueprint``. It adds short
+    CLI commands for the blueprint's commands with defaults scoped to that
+    registration.
 
 
 Version 3.1.3
