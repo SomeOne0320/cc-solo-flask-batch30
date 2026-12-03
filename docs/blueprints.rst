@@ -120,6 +120,59 @@ On top of that you can register blueprints multiple times though not every
 blueprint might respond properly to that.  In fact it depends on how the
 blueprint is implemented if it can be mounted more than once.
 
+Legacy URL Prefixes
+-------------------
+
+When a blueprint's deployment prefix changes, old bookmarks and clients
+that still submit requests to the previous prefix can be kept working by
+passing ``legacy_url_prefixes`` to :meth:`Flask.register_blueprint`. The
+option is specific to that registration, so registering the same blueprint
+again under a different name or prefix is not affected.
+
+.. code-block:: python
+
+    app.register_blueprint(
+        orders,
+        name="orders",
+        url_prefix="/api/v2/orders",
+        legacy_url_prefixes=["/api/v1/orders"],
+    )
+
+For every route registered by this registration -- including routes from
+nested blueprints and rules with converters -- a redirect rule is added
+under each legacy prefix using the same rule and methods. A request to a
+legacy entry is answered with a ``308 Permanent Redirect`` to the
+canonical address under ``url_prefix``. The resolved path parameters and
+the original query string are preserved, and because ``308`` preserves the
+request method and body, a ``POST`` to an old address is followed as a
+``POST`` to the new address. The legacy entries are internal redirect
+endpoints; they never call the blueprint's view, and :func:`~flask.url_for`
+always generates the canonical URLs.
+
+.. code-block:: text
+
+    GET  /api/v1/orders/42?include=items  ->  308
+         Location: /api/v2/orders/42?include=items
+
+    POST /api/v1/orders/create            ->  308
+         Location: /api/v2/orders/create
+
+A single prefix may be passed as a string, or several prefixes as a list or
+tuple. Legacy prefixes of a parent registration are extended with the
+``url_prefix`` of nested blueprints, so the example above also redirects
+``/api/v1/orders/payments/pay/1`` to
+``/api/v2/orders/payments/pay/1`` for a nested payments blueprint mounted
+at ``/payments``.
+
+If a legacy pattern would overlap a route that is already registered --
+for example an application route still served at the old address, the
+same legacy prefix used by another registration, or a legacy prefix equal
+to the canonical prefix -- ``register_blueprint`` raises ``ValueError``
+with a message naming the conflicting rules instead of letting the
+migration rule silently shadow the existing route.
+
+.. versionadded:: 3.2
+
 Nesting Blueprints
 ------------------
 

@@ -6,6 +6,9 @@ from collections import defaultdict
 from functools import update_wrapper
 
 from .. import typing as ft
+from ..globals import request
+from ..helpers import redirect
+from ..helpers import url_for
 from .scaffold import _endpoint_from_view_func
 from .scaffold import _sentinel
 from .scaffold import Scaffold
@@ -13,6 +16,11 @@ from .scaffold import setupmethod
 
 if t.TYPE_CHECKING:  # pragma: no cover
     from .app import App
+
+#: A single legacy URL prefix, or several, accepted by
+#: :meth:`Blueprint.register_blueprint` and
+#: :meth:`~flask.Flask.register_blueprint`.
+LegacyUrlPrefixes = str | t.Iterable[str] | None
 
 DeferredSetupFunction = t.Callable[["BlueprintSetupState"], None]
 T_after_request = t.TypeVar("T_after_request", bound=ft.AfterRequestCallable[t.Any])
@@ -29,6 +37,125 @@ T_url_defaults = t.TypeVar("T_url_defaults", bound=ft.URLDefaultCallable)
 T_url_value_preprocessor = t.TypeVar(
     "T_url_value_preprocessor", bound=ft.URLValuePreprocessorCallable
 )
+
+
+def _normalize_legacy_url_prefixes(
+    legacy_url_prefixes: LegacyUrlPrefixes,
+) -> tuple[str, ...] | None:
+    """Normalize the ``legacy_url_prefixes`` option to a tuple of
+    absolute path prefixes.
+
+    A single string is accepted as one prefix. An iterable of strings is
+    accepted as several prefixes. Trailing slashes are normalized away and
+    duplicate prefixes are removed while preserving order. ``None`` or an
+    empty iterable disables legacy redirects.
+    """
+    if legacy_url_prefixes is None:
+        return None
+
+    if isinstance(legacy_url_prefixes, str):
+        items: t.Iterable[t.Any] = (legacy_url_prefixes,)
+    else:
+        try:
+            items = tuple(legacy_url_prefixes)
+        except TypeError as e:
+            raise TypeError(
+                "'legacy_url_prefixes' must be a string or an iterable of strings."
+            ) from e
+
+    prefixes: list[str] = []
+
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(
+                "Each item in 'legacy_url_prefixes' must be a string, got"
+                f" {type(item).__name__!r}."
+            )
+
+        if not item.startswith("/"):
+            raise ValueError(
+                f"Legacy URL prefix {item!r} must be an absolute path starting"
+                " with '/'."
+            )
+
+        if len(item) > 1:
+            item = item.rstrip("/") or "/"
+
+        if item not in prefixes:
+            prefixes.append(item)
+
+    return tuple(prefixes) or None
+
+
+def _join_url_prefix(prefix: str | None, rule: str) -> str:
+    """Join a registration prefix with a blueprint-relative rule.
+
+    This uses the same slash handling as
+    :meth:`BlueprintSetupState.add_url_rule` so that legacy rules mirror
+    the canonical rules exactly.
+    """
+    if prefix is None:
+        return rule
+
+    if not rule:
+        return prefix
+
+    return f"{prefix.rstrip('/')}/{rule.lstrip('/')}"
+
+
+def _legacy_rule_conflict(
+    app: App,
+    legacy_rule: str,
+    methods: set[str] | None,
+) -> t.Any | None:
+    """Return an existing rule that already owns ``legacy_rule``.
+
+    Two rules with the same pattern and overlapping methods cannot both be
+    served unambiguously by the router. Raising at registration time keeps a
+    migration rule from silently shadowing (or being shadowed by) an
+    existing route.
+    """
+    for existing in app.url_map.iter_rules():
+        if existing.rule != legacy_rule:
+            continue
+
+        if (
+            methods is not None
+            and existing.methods is not None
+            and not (methods & existing.methods)
+        ):
+            continue
+
+        return existing
+
+    return None
+
+
+def _make_legacy_redirect_view(canonical_endpoint: str) -> ft.RouteCallable:
+    """Create the view used by a legacy entry.
+
+    The view never calls the blueprint's business view. It builds the
+    canonical URL for this registration from the matched path arguments,
+    appends the original query string, and responds with ``308`` so that
+    the request method (for example ``POST``) and body are preserved by
+    clients that follow the redirect.
+    """
+
+    def legacy_redirect(**view_args: t.Any) -> ft.ResponseReturnValue:
+        target = url_for(canonical_endpoint, **view_args)
+        query_string = request.environ.get("QUERY_STRING", "")
+
+        if query_string:
+            separator = "&" if "?" in target else "?"
+            target = f"{target}{separator}{query_string}"
+
+        return redirect(target, code=308)
+
+    legacy_redirect.__name__ = (
+        f"_legacy_redirect_{canonical_endpoint.replace('.', '_')}"
+    )
+    legacy_redirect.__qualname__ = legacy_redirect.__name__
+    return legacy_redirect
 
 
 class BlueprintSetupState:
@@ -76,6 +203,17 @@ class BlueprintSetupState:
         #: blueprint.
         self.url_prefix = url_prefix
 
+        #: Alternative prefixes for this registration that should redirect
+        #: to the canonical :attr:`url_prefix`. ``None`` when no legacy
+        #: prefixes were configured.
+        self.legacy_url_prefixes: tuple[str, ...] | None = (
+            _normalize_legacy_url_prefixes(options.get("legacy_url_prefixes"))
+        )
+
+        #: Monotonic counter used to give the internal legacy redirect
+        #: endpoints unique names within this setup state.
+        self._legacy_rule_count = 0
+
         self.name = self.options.get("name", blueprint.name)
         self.name_prefix = self.options.get("name_prefix", "")
 
@@ -94,26 +232,83 @@ class BlueprintSetupState:
         """A helper method to register a rule (and optionally a view function)
         to the application.  The endpoint is automatically prefixed with the
         blueprint's name.
+
+        If ``legacy_url_prefixes`` was given for this registration, an
+        additional redirect rule is registered for every one of the prefixes
+        using the same relative rule. The legacy rule keeps the same methods
+        and path converters, and redirects with ``308`` to the canonical
+        endpoint so the request method and query string are preserved.
         """
-        if self.url_prefix is not None:
-            if rule:
-                rule = "/".join((self.url_prefix.rstrip("/"), rule.lstrip("/")))
-            else:
-                rule = self.url_prefix
+        relative_rule = rule
+        canonical_rule = _join_url_prefix(self.url_prefix, rule)
         options.setdefault("subdomain", self.subdomain)
         if endpoint is None:
             endpoint = _endpoint_from_view_func(view_func)  # type: ignore
+        canonical_endpoint = f"{self.name_prefix}.{self.name}.{endpoint}".lstrip(".")
         defaults = self.url_defaults
         if "defaults" in options:
             defaults = dict(defaults, **options.pop("defaults"))
 
         self.app.add_url_rule(
-            rule,
-            f"{self.name_prefix}.{self.name}.{endpoint}".lstrip("."),
+            canonical_rule,
+            canonical_endpoint,
             view_func,
             defaults=defaults,
             **options,
         )
+
+        if self.legacy_url_prefixes:
+            self._add_legacy_url_rules(
+                relative_rule=relative_rule,
+                canonical_endpoint=canonical_endpoint,
+                defaults=defaults,
+                options=options,
+            )
+
+    def _add_legacy_url_rules(
+        self,
+        *,
+        relative_rule: str,
+        canonical_endpoint: str,
+        defaults: dict[str, t.Any],
+        options: dict[str, t.Any],
+    ) -> None:
+        """Register the legacy redirect entries for one canonical rule."""
+        canonical_rules = self.app.url_map._rules_by_endpoint.get(canonical_endpoint)
+        canonical_methods: set[str] | None = (
+            canonical_rules[-1].methods if canonical_rules else None
+        )
+
+        for legacy_prefix in self.legacy_url_prefixes or ():
+            legacy_rule = _join_url_prefix(legacy_prefix, relative_rule)
+            conflict = _legacy_rule_conflict(self.app, legacy_rule, canonical_methods)
+
+            if conflict is not None:
+                raise ValueError(
+                    f"Cannot register legacy URL prefix {legacy_prefix!r} for"
+                    f" blueprint {self.name!r}: the legacy rule {legacy_rule!r}"
+                    f" conflicts with the existing rule {conflict.rule!r}"
+                    f" (endpoint {conflict.endpoint!r}). Legacy prefixes must"
+                    " not overlap routes that are already registered. Choose a"
+                    " different 'legacy_url_prefixes' value or remove the"
+                    " conflicting route."
+                )
+
+            self._legacy_rule_count += 1
+            legacy_endpoint = f"{canonical_endpoint}.__legacy_{self._legacy_rule_count}"
+            legacy_options = dict(options)
+            legacy_options.pop("methods", None)
+
+            self.app.add_url_rule(
+                legacy_rule,
+                legacy_endpoint,
+                _make_legacy_redirect_view(canonical_endpoint),
+                methods=(
+                    sorted(canonical_methods) if canonical_methods is not None else None
+                ),
+                defaults=defaults,
+                **legacy_options,
+            )
 
 
 class Blueprint(Scaffold):
@@ -253,10 +448,22 @@ class Blueprint(Scaffold):
         return BlueprintSetupState(self, app, options, first_registration)
 
     @setupmethod
-    def register_blueprint(self, blueprint: Blueprint, **options: t.Any) -> None:
+    def register_blueprint(
+        self,
+        blueprint: Blueprint,
+        *,
+        legacy_url_prefixes: LegacyUrlPrefixes = None,
+        **options: t.Any,
+    ) -> None:
         """Register a :class:`~flask.Blueprint` on this blueprint. Keyword
         arguments passed to this method will override the defaults set
         on the blueprint.
+
+        :param legacy_url_prefixes: One or more old path prefixes for this
+            nested registration. Requests under a legacy prefix are
+            redirected to the prefix used by this registration. Legacy
+            prefixes inherited from the parent registration are extended
+            with this blueprint's ``url_prefix`` automatically.
 
         .. versionchanged:: 2.0.1
             The ``name`` option can be used to change the (pre-dotted)
@@ -268,6 +475,7 @@ class Blueprint(Scaffold):
         """
         if blueprint is self:
             raise ValueError("Cannot register a blueprint on itself")
+        options["legacy_url_prefixes"] = legacy_url_prefixes
         self._blueprints.append((blueprint, options))
 
     def register(self, app: App, options: dict[str, t.Any]) -> None:
@@ -372,6 +580,39 @@ class Blueprint(Scaffold):
                 bp_options["url_prefix"] = bp_url_prefix
             elif state.url_prefix is not None:
                 bp_options["url_prefix"] = state.url_prefix
+
+            # Compose legacy prefixes exactly like the canonical prefix so
+            # that legacy entries for this registration also cover routes
+            # contributed by nested blueprints. Parent legacy prefixes are
+            # extended with the child's own prefix segment; legacy prefixes
+            # given directly on the nested registration are kept as well.
+            composed_legacy: list[str] = []
+
+            parent_legacy = getattr(state, "legacy_url_prefixes", None)
+
+            if parent_legacy:
+                for legacy_prefix in parent_legacy:
+                    composed = (
+                        _join_url_prefix(legacy_prefix, bp_url_prefix)
+                        if bp_url_prefix is not None
+                        else legacy_prefix
+                    )
+
+                    if composed not in composed_legacy:
+                        composed_legacy.append(composed)
+
+            child_legacy = _normalize_legacy_url_prefixes(
+                bp_options.get("legacy_url_prefixes")
+            )
+
+            for legacy_prefix in child_legacy or ():
+                if legacy_prefix not in composed_legacy:
+                    composed_legacy.append(legacy_prefix)
+
+            if composed_legacy:
+                bp_options["legacy_url_prefixes"] = tuple(composed_legacy)
+            else:
+                bp_options.pop("legacy_url_prefixes", None)
 
             bp_options["name_prefix"] = name
             blueprint.register(app, bp_options)

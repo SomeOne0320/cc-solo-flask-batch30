@@ -30,6 +30,13 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   ``register_blueprint`` accepts ``legacy_url_prefixes``, one or more old
+    path prefixes for a registration. Routes under a legacy prefix redirect
+    with ``308`` to the canonical ``url_prefix`` address, preserving methods,
+    path parameters and the query string. Nested blueprints and converters
+    are supported, ``url_for`` always generates canonical URLs, and conflicts
+    with existing routes raise ``ValueError``. The option only affects the
+    registration it is passed to.
 
 
 Version 3.1.3

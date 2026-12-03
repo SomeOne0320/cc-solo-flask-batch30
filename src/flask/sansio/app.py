@@ -568,7 +568,12 @@ class App(Scaffold):
             self.jinja_env.auto_reload = value
 
     @setupmethod
-    def register_blueprint(self, blueprint: Blueprint, **options: t.Any) -> None:
+    def register_blueprint(
+        self,
+        blueprint: Blueprint,
+        legacy_url_prefixes: str | t.Iterable[str] | None = None,
+        **options: t.Any,
+    ) -> None:
         """Register a :class:`~flask.Blueprint` on the application. Keyword
         arguments passed to this method will override the defaults set on the
         blueprint.
@@ -578,12 +583,28 @@ class App(Scaffold):
 
         :param blueprint: The blueprint to register.
         :param url_prefix: Blueprint routes will be prefixed with this.
+        :param legacy_url_prefixes: One or more old URL prefixes that were
+            used by this blueprint before its ``url_prefix`` changed. For
+            every route registered by this blueprint (including routes from
+            nested blueprints), a redirect rule is added under each legacy
+            prefix. Requests to a legacy entry are redirected with ``308``
+            (which preserves the request method and body) to the canonical
+            URL under ``url_prefix``; path arguments and the query string
+            are preserved. The legacy rules are internal redirect endpoints,
+            so :func:`~flask.url_for` always generates the canonical URLs.
+            A legacy pattern that overlaps an already registered route
+            raises ``ValueError`` instead of silently shadowing it. This
+            option only affects this registration, so registering the same
+            blueprint again under a different name or prefix is unaffected.
         :param subdomain: Blueprint routes will match on this subdomain.
         :param url_defaults: Blueprint routes will use these default values for
             view arguments.
         :param options: Additional keyword arguments are passed to
             :class:`~flask.blueprints.BlueprintSetupState`. They can be
             accessed in :meth:`~flask.Blueprint.record` callbacks.
+
+        .. versionchanged:: 3.2
+            Added the ``legacy_url_prefixes`` parameter.
 
         .. versionchanged:: 2.0.1
             The ``name`` option can be used to change the (pre-dotted)
@@ -593,6 +614,7 @@ class App(Scaffold):
 
         .. versionadded:: 0.7
         """
+        options["legacy_url_prefixes"] = legacy_url_prefixes
         blueprint.register(self, options)
 
     def iter_blueprints(self) -> t.ValuesView[Blueprint]:
